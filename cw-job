@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""cw-job: launch long-running jobs so Claude Wrangler can track them.
+
+  cw-job run [--name NAME] [--total N] [--expect 2h] [--tag k=v]... [--detach] -- CMD...
+  cw-job step N [--total M] [--msg TEXT] [key=value...]   report progress (inside a job)
+  cw-job tag key=value...                                  attach ids, e.g. tinker=<run uuid>
+  cw-job list [--json] [--hours 24]                        running jobs and ones that ended recently
+  cw-job forget ID                                         drop a job's record
+
+`run` records the job in ~/.local/state/claude-jobs/<id>.json: name, command, cwd, host,
+process ids, start time, and the Claude Code session that launched it
+(CLAUDE_CODE_SESSION_ID, which Claude Code sets for everything it starts). When the
+command exits it records the end time and exit code. SIGHUP is ignored, as with nohup.
+--detach starts it in the background with output in ~/.local/state/claude-jobs/<id>.log
+and prints the job id and log path. Without it, `run` waits and returns the exit code.
+Over ssh the session id is not passed along: launch with
+  ssh gpubox cw-job run --session $CLAUDE_CODE_SESSION_ID --session-host $(hostname) ... -- CMD
+
+The command gets CW_JOB_ID and CW_JOB_PROGRESS in its environment. Progress is JSON lines
+appended to $CW_JOB_PROGRESS; every key is optional:
+
+  {"t": 1796700000.0, "step": 384, "total": 600, "msg": "eval acc 0.71", "tags": {"tinker": "<uuid>"}}
+
+or "frac": 0.64 instead of step/total. From Python, without depending on this script:
+
+  def cw_progress(**fields):
+      path = os.environ.get("CW_JOB_PROGRESS")
+      if path:
+          with open(path, "a") as f:
+              f.write(json.dumps({"t": time.time(), **fields}) + "\\n")
+
+The ETA comes from the step rate over the last 50 steps (ignoring gaps over an hour,
+e.g. a resume), else from --expect.
+"""
+import argparse
+import json
+import os
+import re
+import secrets
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+STATE = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local' / 'state') / 'claude-jobs'
+RATE_WINDOW_STEPS = 50
+
+
+def meta_path(job_id):
+    return STATE / f'{job_id}.json'
+
+
+def write_meta(meta):
+    tmp = meta_path(meta['id']).with_suffix(f'.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps(meta, indent=1))
+    tmp.replace(meta_path(meta['id']))
+
+
+def duration(text):
+    match = re.fullmatch(r'(\d+(?:\.\d+)?)([smhd]?)', text.strip())
+    if not match:
+        raise argparse.ArgumentTypeError(f'not a duration: {text} (e.g. 90m, 2h, 3600)')
+    return float(match.group(1)) * {'': 1, 's': 1, 'm': 60, 'h': 3600, 'd': 86400}[match.group(2)]
+
+
+def number(text):
+    value = float(text)
+    return int(value) if value.is_integer() else value
+
+
+def pairs(items):
+    out = {}
+    for item in items:
+        key, sep, value = item.partition('=')
+        if not sep:
+            sys.exit(f'cw-job: expected key=value, got {item!r}')
+        out[key] = value
+    return out
+
+
+def append_progress(path, fields):
+    with open(path, 'a') as f:
+        f.write(json.dumps({'t': time.time(), **fields}) + '\n')
+
+
+def cmd_run(args):
+    command = args.command[1:] if args.command[:1] == ['--'] else args.command
+    if not command:
+        sys.exit('cw-job run: no command (put it after --)')
+    STATE.mkdir(parents=True, exist_ok=True)
+    name = args.name or ' '.join(Path(command[0]).name if i == 0 else a for i, a in enumerate(command[:4]))[:60]
+    slug = re.sub(r'[^a-z0-9]+', '-', name.lower()).strip('-')[:30] or 'job'
+    job_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{slug}-{secrets.token_hex(2)}"
+    log = STATE / f'{job_id}.log' if args.detach else None
+    if args.detach and os.fork():
+        print(job_id)
+        print(f'log: {log}')
+        return 0
+    if args.detach:
+        os.setsid()
+        out = open(log, 'ab', buffering=0)
+        os.dup2(out.fileno(), 1)
+        os.dup2(out.fileno(), 2)
+        os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
+    progress = STATE / f'{job_id}.progress.jsonl'
+    progress.touch()
+    meta = {
+        'id': job_id, 'name': name, 'command': command, 'cwd': os.getcwd(),
+        'host': socket.gethostname(),
+        'session_id': args.session or os.environ.get('CLAUDE_CODE_SESSION_ID'),
+        'session_host': args.session_host or socket.gethostname(),
+        'total': args.total, 'expect_seconds': args.expect, 'tags': pairs(args.tag),
+        'started_at': time.time(), 'wrapper_pid': os.getpid(), 'pid': None,
+        'ended_at': None, 'exit_code': None, 'signal': None, 'log': str(log) if log else None,
+    }
+    write_meta(meta)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)  # inherited across exec: the job outlives its terminal
+    env = dict(os.environ, CW_JOB_ID=job_id, CW_JOB_PROGRESS=str(progress))
+    try:
+        child = subprocess.Popen(command, env=env)
+    except OSError as e:
+        meta.update(ended_at=time.time(), exit_code=127)
+        write_meta(meta)
+        print(f'cw-job: {e}', file=sys.stderr)
+        return 127
+    meta['pid'] = child.pid
+    write_meta(meta)
+
+    def forward(signum, _frame):
+        child.send_signal(signum)
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGUSR1, signal.SIGUSR2):
+        signal.signal(signum, forward)
+    code = child.wait()
+    meta.update(ended_at=time.time(), exit_code=code if code >= 0 else None,
+                signal=signal.Signals(-code).name if code < 0 else None)
+    write_meta(meta)
+    return code if code >= 0 else 128 - code
+
+
+def progress_file(job_id):
+    if job_id:
+        return STATE / f'{job_id}.progress.jsonl'
+    path = os.environ.get('CW_JOB_PROGRESS')
+    if not path:
+        sys.exit('cw-job: not inside a cw-job run (no CW_JOB_PROGRESS); pass --job ID')
+    return Path(path)
+
+
+def cmd_step(args):
+    fields = {'step': args.step}
+    if args.total is not None:
+        fields['total'] = args.total
+    if args.msg:
+        fields['msg'] = args.msg
+    fields.update(pairs(args.extra))
+    append_progress(progress_file(args.job), fields)
+
+
+def cmd_tag(args):
+    append_progress(progress_file(args.job), {'tags': pairs(args.pairs)})
+
+
+def alive(pid):
+    if not pid:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:  # a zombie or a reused pid is not our job
+        return Path(f'/proc/{pid}/stat').read_text().split(')')[-1].split()[0] != 'Z'
+    except OSError:
+        return True
+
+
+def summarize(meta, now):
+    """A job's record plus what its progress lines say: state, step/total, fraction, ETA."""
+    job = dict(meta, step=None, frac=None, msg=None, last_progress_at=None, eta_end=None, progress=None)
+    job['tags'] = dict(meta.get('tags') or {})
+    steps = []
+    try:
+        lines = (STATE / f"{meta['id']}.progress.jsonl").read_text(errors='replace').splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            p = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(p, dict):
+            continue
+        job['last_progress_at'] = p.get('t') or job['last_progress_at']
+        job['tags'].update(p.get('tags') or {})
+        for key in ('total', 'msg', 'frac'):
+            if p.get(key) is not None:
+                job[key] = p[key]
+        if p.get('step') is not None:
+            job['step'] = p['step']
+            if p.get('t'):
+                steps.append((float(p['step']), p['t']))
+    if meta.get('ended_at'):
+        job['state'] = 'done' if meta.get('exit_code') == 0 else 'failed'
+    elif alive(meta.get('pid')) or (meta.get('pid') is None and alive(meta.get('wrapper_pid'))):
+        job['state'] = 'running'
+    else:
+        job['state'] = 'lost'  # killed without a chance to record its end (SIGKILL, reboot)
+    total = job['total']
+    if job['step'] is not None and total:
+        job['progress'] = min(1.0, float(job['step']) / float(total))
+    elif job['frac'] is not None:
+        job['progress'] = min(1.0, max(0.0, float(job['frac'])))
+    if job['state'] != 'running':
+        return job
+    window = [s for s in steps if s[0] > steps[-1][0] - RATE_WINDOW_STEPS] if steps else []
+    for i in range(len(window) - 1, 0, -1):
+        if window[i][1] - window[i - 1][1] > 3600:  # a resume: don't average the downtime in
+            window = window[i:]
+            break
+    if total and len(window) >= 2 and window[-1][0] > window[0][0]:
+        per_step = (window[-1][1] - window[0][1]) / (window[-1][0] - window[0][0])
+        job['eta_end'] = window[-1][1] + (float(total) - window[-1][0]) * per_step
+        job['eta_end'] = max(job['eta_end'], now)
+    elif job['progress'] and job['progress'] > 0.01 and job['frac'] is not None:
+        elapsed = (job['last_progress_at'] or now) - meta['started_at']
+        job['eta_end'] = max(now, meta['started_at'] + elapsed / job['progress'])
+    elif meta.get('expect_seconds'):
+        job['eta_end'] = max(now, meta['started_at'] + meta['expect_seconds'])
+        if job['progress'] is None:
+            job['progress'] = min(1.0, (now - meta['started_at']) / meta['expect_seconds'])
+    return job
+
+
+def jobs(hours):
+    now = time.time()
+    out = []
+    for path in STATE.glob('*.json'):
+        try:
+            meta = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        job = summarize(meta, now)
+        if job['state'] == 'running' or (job.get('ended_at') or job['started_at']) > now - hours * 3600:
+            out.append(job)
+    out.sort(key=lambda j: (j['state'] != 'running', -j['started_at']))
+    return out
+
+
+def cmd_list(args):
+    found = jobs(args.hours)
+    if args.json:
+        json.dump({'host': socket.gethostname(), 'now': time.time(), 'jobs': found}, sys.stdout)
+        return
+    now = time.time()
+    for j in found:
+        step = f" step {j['step']}/{j['total']}" if j['step'] is not None and j['total'] else ''
+        pct = f" {round(100 * j['progress'])}%" if j['progress'] is not None else ''
+        eta = f" eta {time.strftime('%H:%M', time.localtime(j['eta_end']))}" if j['eta_end'] else ''
+        end = f" exit {j['exit_code'] if j['exit_code'] is not None else j['signal']}" if j['ended_at'] else ''
+        age = int((now - j['started_at']) / 60)
+        print(f"{j['state']:8} {j['id']}  {j['name']}{step}{pct}{eta}{end}  ({age}m)")
+
+
+def cmd_forget(args):
+    for suffix in ('.json', '.progress.jsonl', '.log'):
+        (STATE / f'{args.id}{suffix}').unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog='cw-job', description=__doc__.split('\n')[0])
+    sub = parser.add_subparsers(dest='cmd', required=True)
+    run = sub.add_parser('run', help='launch and track a command')
+    run.add_argument('--name')
+    run.add_argument('--total', type=number, help='total steps, if the job reports steps')
+    run.add_argument('--expect', type=duration, help='expected run time, e.g. 90m (for an ETA without steps)')
+    run.add_argument('--tag', action='append', default=[], help='key=value, e.g. tinker=<uuid>')
+    run.add_argument('--session', help='launching Claude session id (default: $CLAUDE_CODE_SESSION_ID)')
+    run.add_argument('--session-host', help='host that session runs on (default: this one)')
+    run.add_argument('--detach', action='store_true', help='run in the background; output to a log file')
+    run.add_argument('command', nargs=argparse.REMAINDER)
+    step = sub.add_parser('step', help='report progress from inside a job')
+    step.add_argument('step', type=number)
+    step.add_argument('--total', type=number)
+    step.add_argument('--msg')
+    step.add_argument('--job', help='job id, when not inside the job')
+    step.add_argument('extra', nargs='*', help='key=value')
+    tag = sub.add_parser('tag', help='attach key=value tags to a job')
+    tag.add_argument('pairs', nargs='+')
+    tag.add_argument('--job')
+    lst = sub.add_parser('list', help='running and recently ended jobs')
+    lst.add_argument('--json', action='store_true')
+    lst.add_argument('--hours', type=float, default=24)
+    forget = sub.add_parser('forget', help="drop a job's record")
+    forget.add_argument('id')
+    args = parser.parse_args()
+    return {'run': cmd_run, 'step': cmd_step, 'tag': cmd_tag, 'list': cmd_list,
+            'forget': cmd_forget}[args.cmd](args) or 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

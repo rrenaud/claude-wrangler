@@ -1,0 +1,10 @@
+.cw-logo { color: #d97757; font-weight: bold; }
+.cw-count { font-weight: bold; }
+.cw-ask { color: #ff8a3d; }
+.cw-done { color: #7fd17f; }
+.cw-busy { color: #8ab4f8; }
+.cw-idle { color: #999999; }
+.cw-item { padding-top: 4px; padding-bottom: 4px; }
+.cw-title { font-weight: bold; }
+.cw-where { color: #aaaaaa; font-size: 0.9em; }
+.cw-detail { color: #bbbbbb; font-size: 0.85em; }

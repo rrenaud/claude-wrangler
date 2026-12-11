@@ -1,0 +1,7 @@
+{
+  "name": "Claude Wrangler",
+  "description": "Claude Code sessions across hosts in the top bar: what is waiting on you, what finished, what is running. Click to jump to its tmux pane.",
+  "uuid": "claude-wrangler@rrenaud",
+  "shell-version": ["45", "46", "47", "48"],
+  "version": 1
+}

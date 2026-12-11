@@ -14,7 +14,7 @@ has finished a turn you have not looked at since ("done"). Looking at it means
 opening it from here, typing in its tmux client after it finished, or having
 its terminal window focused.
 
-Config: ~/.config/claude-wrangler/config.json, e.g. {"hosts": ["echoform", "prune", "beast"]}.
+Config: ~/.config/claude-wrangler/config.json, e.g. {"hosts": ["laptop", "gpubox"]}.
 The local host is probed directly; others over ssh (multiplexed).
 """
 import json
@@ -43,7 +43,7 @@ def config():
     try:
         return json.loads(CONFIG.read_text())
     except (OSError, ValueError):
-        return {'hosts': [LOCAL, 'prune', 'beast']}
+        return {'hosts': [LOCAL]}
 
 
 def ssh_argv(host, *extra):
