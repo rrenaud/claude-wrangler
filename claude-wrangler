@@ -1,0 +1,468 @@
+#!/usr/bin/env python3
+"""claude-wrangler: what your Claude Code sessions are doing, across hosts.
+
+  claude-wrangler snapshot            JSON for the GNOME extension (or `| jq`)
+  claude-wrangler list                the same, as text
+  claude-wrangler jobs                my jobs (cw-job, gpuq, tinker) with progress, ETAs, resource free times
+  claude-wrangler open HOST SESSION   focus that session's tmux pane in a terminal
+  claude-wrangler new HOST [DIR]      start claude in a new tmux window on HOST
+  claude-wrangler seen [HOST SESSION] mark one session (or all) as looked at
+
+Each host runs probe.py (locally, or piped over ssh) and reports its live
+sessions. A session needs attention when it is blocked on a prompt ("ask") or
+has finished a turn you have not looked at since ("done"). Looking at it means
+opening it from here, typing in its tmux client after it finished, or having
+its terminal window focused.
+
+Config: ~/.config/claude-wrangler/config.json, e.g. {"hosts": ["echoform", "prune", "beast"]}.
+The local host is probed directly; others over ssh (multiplexed).
+"""
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(os.path.realpath(__file__)).parent
+PROBE = HERE / 'probe.py'
+CONFIG = Path.home() / '.config' / 'claude-wrangler' / 'config.json'
+CACHE = Path.home() / '.cache' / 'claude-wrangler'
+SEEN = CACHE / 'seen.json'
+LAST = CACHE / 'snapshot.json'
+JOB_LINKS = Path.home() / '.cache' / 'claude-job-links.json'
+LOCAL = os.uname().nodename
+ORDER = {'ask': 0, 'done': 1, 'busy': 2, 'idle': 3}
+
+
+def config():
+    try:
+        return json.loads(CONFIG.read_text())
+    except (OSError, ValueError):
+        return {'hosts': [LOCAL, 'prune', 'beast']}
+
+
+def ssh_argv(host, *extra):
+    CACHE.mkdir(parents=True, exist_ok=True)
+    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ControlMaster=auto',
+            '-o', f'ControlPath={CACHE}/ssh-%r@%h:%p', '-o', 'ControlPersist=10m', *extra, host]
+
+
+def on_host(host, command, stdin=None, timeout=15):
+    """Run a shell command on host (locally if it is this machine)."""
+    argv = ['sh', '-c', command] if host == LOCAL else ssh_argv(host) + [command]
+    return subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout)
+
+
+def probe(host):
+    try:
+        proc = on_host(host, 'python3 -', stdin=PROBE.read_text())
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr.strip().splitlines() or ['probe failed'])[-1])
+        view = json.loads(proc.stdout)
+        view['host'] = host
+        return view
+    except Exception as e:  # noqa: BLE001 - one bad host must not hide the others
+        return {'host': host, 'error': str(e), 'sessions': [], 'recent_dirs': []}
+
+
+def load_json(path, default):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def save_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(data))
+    tmp.replace(path)
+
+
+def active_window_title():
+    try:
+        proc = subprocess.run(['xdotool', 'getactivewindow', 'getwindowname'],
+                              capture_output=True, text=True, timeout=2)
+        return proc.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+
+
+def jobs_by_session(since):
+    """Jobs (gpuq runs etc.) launched by each session, from the gpuq extension's link cache."""
+    out = {}
+    for job_id, entry in load_json(JOB_LINKS, {}).items():
+        found = entry.get('found') or {}
+        if not found.get('session_id'):
+            continue
+        out.setdefault(found['session_id'], []).append(
+            {'id': job_id, 'host': found.get('host'), 'strong': found.get('strong'),
+             'timestamp': found.get('timestamp')})
+    for jobs in out.values():
+        jobs.sort(key=lambda j: j['timestamp'] or '', reverse=True)
+    return out
+
+
+def classify(session, seen_at, focused_title):
+    tmux = session.get('tmux') or {}
+    # Seen when you typed into its tmux client while its window was showing, or its terminal has focus now.
+    seen_at = max(seen_at, tmux.get('viewed_at') or 0)
+    where = f"{session['host']}:{tmux.get('session')}:{tmux.get('window_index')}:"
+    if tmux and focused_title.startswith(where):
+        seen_at = time.time()
+    session['seen_at'] = seen_at
+    status = session.get('status')
+    if session.get('prompt') or status == 'waiting':
+        return 'ask'
+    if status == 'idle':
+        finished = session.get('status_at') or 0
+        if finished > seen_at + 1 and session.get('last_assistant') and finished - session['started_at'] > 5:
+            return 'done'
+        return 'idle'
+    return 'busy'
+
+
+def snapshot():
+    hosts = config()['hosts']
+    with ThreadPoolExecutor(len(hosts)) as pool:
+        views = list(pool.map(probe, hosts))
+    if not SEEN.exists():  # first run: what already finished is old news
+        save_json(SEEN, {f"{v['host']}/{s['session_id']}": time.time() for v in views for s in v['sessions']})
+    seen = load_json(SEEN, {})
+    focused = active_window_title()
+    jobs = jobs_by_session(time.time() - 2 * 86400)
+    now = time.time()
+    sessions = []
+    for view in views:
+        skew = now - view.get('now', now)  # remote clocks
+        for s in view['sessions']:
+            for key in ('status_at', 'started_at', 'mtime'):
+                if s.get(key):
+                    s[key] += skew
+            if (s.get('tmux') or {}).get('viewed_at'):
+                s['tmux']['viewed_at'] += skew
+            if s.get('last_user_at'):
+                s['last_user_ts'] = epoch(s['last_user_at']) + skew
+            s['host'] = view['host']
+            s['key'] = f"{view['host']}/{s['session_id']}"
+            s['state'] = classify(s, seen.get(s['key'], 0), focused)
+            s['jobs'] = jobs.get(s['session_id'], [])[:5]
+            sessions.append(s)
+    sessions.sort(key=lambda s: (ORDER[s['state']], -(s.get('status_at') or 0)))
+    counts = {state: sum(s['state'] == state for s in sessions) for state in ORDER}
+    out = {'now': now, 'counts': counts, 'sessions': sessions,
+           'hosts': [{'host': v['host'], 'error': v.get('error'), 'recent_dirs': v.get('recent_dirs', [])}
+                     for v in views]}
+    save_json(LAST, out)
+    return out
+
+
+def gpuq_sources():
+    """The job sources the gpuq top-bar extension polls (gpuq on each host, tinker)."""
+    if 'job_sources' in config():
+        return config()['job_sources']
+    schemas = Path.home() / '.local/share/gnome-shell/extensions/gpuq@mcgrof.github.io/schemas'
+    proc = subprocess.run(['gsettings', '--schemadir', str(schemas), 'get',
+                           'org.gnome.shell.extensions.gpuq', 'sources'], capture_output=True, text=True)
+    try:
+        import ast
+        return ast.literal_eval(proc.stdout.strip())
+    except (ValueError, SyntaxError):
+        return []
+
+
+def run_source(command):
+    try:
+        proc = subprocess.run(['sh', '-c', command], capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr.strip().splitlines() or ['failed'])[-1])
+        return json.loads(proc.stdout)
+    except Exception as e:  # noqa: BLE001
+        return {'error': str(e), 'command': command}
+
+
+def epoch(iso):
+    from datetime import datetime
+    return datetime.fromisoformat(iso).timestamp() if iso else None
+
+
+def segment(job, now, me):
+    """One job as a bar on its resource's timeline: everyone's jobs, so the wait is visible."""
+    end = epoch(job.get('expected_end'))
+    start = epoch(job.get('started_at')) if job.get('state') != 'queued' else None
+    if start is None and end and job.get('expected_seconds'):
+        start = end - job['expected_seconds']
+    session = job.get('claude_session') or {}
+    return {'id': job['run_id'], 'start': start or now, 'end': end or now, 'state': job.get('state'),
+            'mine': job.get('username') == me, 'user': job.get('username'),
+            'experiment': job.get('experiment_id'), 'description': job.get('description'),
+            'session_host': session.get('host'), 'session_id': session.get('session_id')}
+
+
+def cw_list(host):
+    """Jobs launched with cw-job on host (running, or ended in the last 12h)."""
+    try:
+        proc = on_host(host, '[ -x ~/.local/bin/cw-job ] || exit 0; ~/.local/bin/cw-job list --json --hours 12')
+        if proc.returncode != 0:
+            raise RuntimeError((proc.stderr.strip().splitlines() or ['failed'])[-1])
+        view = json.loads(proc.stdout) if proc.stdout.strip() else {'jobs': [], 'now': time.time()}
+        return dict(view, host=host)
+    except Exception as e:  # noqa: BLE001
+        return {'host': host, 'error': str(e), 'command': f'cw-job list on {host}'}
+
+
+def cw_entry(job, host, skew):
+    """A cw-job record in the shape of the other job sources' entries."""
+    shift = lambda t: t + skew if t else t  # noqa: E731 - remote clocks
+    ended = shift(job.get('ended_at'))
+    return {
+        'source': f'cw:{host}', 'kind': 'cw', 'host': host, 'resource': host, 'id': job['id'],
+        'experiment': job['name'], 'description': job['name'], 'state': job['state'], 'position': None,
+        'claude_session': {'session_id': job['session_id'], 'host': job.get('session_host') or host}
+        if job.get('session_id') else None,
+        'start_at': shift(job['started_at']), 'end_at': ended or shift(job.get('eta_end')), 'ended_at': ended,
+        'progress': 1.0 if job['state'] == 'done' else job.get('progress'),
+        'step': job.get('step'), 'steps': job.get('total'), 'msg': job.get('msg'),
+        'exit_code': job.get('exit_code'), 'signal': job.get('signal'), 'tags': job.get('tags') or {},
+        'log': job.get('log'), 'cwd': job.get('cwd'), 'command': job.get('command'),
+    }
+
+
+def jobs():
+    """My jobs with progress and ETAs, and when each resource frees up.
+
+    Sources: cw-job on each host, plus the gpuq extension's sources (gpuq per host,
+    tinker). A tinker run claimed by a cw-job (tag tinker=<run id>) shows once, as the
+    cw-job. sources_ok names the sources that answered, so a caller can tell a job that
+    ended from one whose source failed this time."""
+    import getpass
+    me = config().get('username', getpass.getuser())
+    sources = gpuq_sources()
+    hosts = config()['hosts']
+    with ThreadPoolExecutor(max(1, len(sources) + len(hosts))) as pool:
+        cw_views = list(pool.map(cw_list, hosts))
+        views = list(pool.map(run_source, sources))
+    now = time.time()
+    out_jobs, resources, errors, sources_ok = [], [], [], []
+    claimed = set()
+    for view in cw_views:
+        if 'error' in view:
+            errors.append(view)
+            continue
+        sources_ok.append(f"cw:{view['host']}")
+        for job in view['jobs']:
+            entry = cw_entry(job, view['host'], now - view.get('now', now))
+            claimed.update(v for k, v in entry['tags'].items() if k == 'tinker')
+            out_jobs.append(entry)
+    for view in views:
+        if 'error' in view:
+            errors.append(view)
+            continue
+        host = view['host']
+        sources_ok.append(f'gpuq:{host}')
+        mine_all = host == 'tinker'  # tinker runs are all on my account
+        for slot in view['resources']:
+            active, queue = slot.get('active'), slot.get('queue', [])
+            ends = [epoch(j.get('expected_end')) for j in ([active] if active else []) + queue]
+            ends = [e for e in ends if e]
+            if not mine_all:
+                resources.append({
+                    'host': host, 'name': slot['name'],
+                    'user': active and active['username'], 'mine': bool(active and active['username'] == me),
+                    'experiment': active and active['experiment_id'],
+                    'free_at': max(ends) if ends else None, 'busy_until_active': ends[0] if active and ends else None,
+                    'queued': len(queue), 'queued_mine': sum(j['username'] == me for j in queue),
+                    'utilization': ((slot.get('telemetry') or {}).get('stats') or {}).get('utilization'),
+                    'segments': [segment(j, now, me) for j in ([active] if active else []) + queue],
+                })
+            for job in ([active] if active else []) + queue:
+                if not (mine_all or job.get('username') == me) or job['run_id'] in claimed:
+                    continue
+                entry = {'source': f'gpuq:{host}', 'host': host, 'resource': slot['name'], 'id': job['run_id'],
+                         'experiment': job.get('experiment_id'), 'description': job.get('description'),
+                         'state': job.get('state'), 'position': job.get('position'),
+                         'claude_session': job.get('claude_session'), 'kind': 'tinker' if mine_all else 'gpuq'}
+                remaining = job.get('remaining_seconds')
+                end = epoch(job.get('expected_end')) or (now + remaining if remaining is not None else None)
+                entry['end_at'] = end
+                match = re.search(r'step (\d+)/(\d+)', job.get('description') or '')
+                if match:
+                    entry['step'], entry['steps'] = int(match.group(1)), int(match.group(2))
+                    entry['progress'] = entry['step'] / max(1, entry['steps'])
+                if job.get('state') == 'queued':
+                    entry['start_at'] = end - job['expected_seconds'] if end and job.get('expected_seconds') else None
+                elif job.get('started_at'):
+                    entry['start_at'] = epoch(job['started_at'])
+                    if end and 'progress' not in entry:
+                        entry['progress'] = min(1, max(0, (now - entry['start_at']) / max(1, end - entry['start_at'])))
+                out_jobs.append(entry)
+    rank = {'running': 0, 'queued': 1}
+    out_jobs.sort(key=lambda j: (rank.get(j['state'], 2), j.get('end_at') or 1e18 if j['state'] in rank
+                                 else -(j.get('ended_at') or j.get('start_at') or 0)))
+    return {'now': now, 'jobs': out_jobs, 'resources': resources, 'errors': errors, 'sources_ok': sources_ok}
+
+
+def mark_seen(keys):
+    seen = load_json(SEEN, {})
+    now = time.time()
+    for key in keys:
+        seen[key] = now
+    save_json(SEEN, seen)
+
+
+def find_session(host, session_id):
+    for s in load_json(LAST, {}).get('sessions', []):
+        if s['host'] == host and s['session_id'] == session_id:
+            return s
+    return next((s for s in snapshot()['sessions']
+                 if s['host'] == host and s['session_id'] == session_id), None)
+
+
+def terminal_window(host, tmux_session, wait=0.0):
+    """X window id of a terminal showing host's tmux session (titles are '#h:#S:#I:#W').
+
+    Polls up to `wait` seconds, for a client whose title has not caught up with a switch yet."""
+    deadline = time.time() + wait
+    while True:
+        try:
+            proc = subprocess.run(['xdotool', 'search', '--name', f'^{re.escape(host)}:{re.escape(tmux_session)}:'],
+                                  capture_output=True, text=True, timeout=3)
+            ids = proc.stdout.split()
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if ids or time.time() >= deadline:
+            return ids[-1] if ids else None
+        time.sleep(0.1)
+
+
+def tmux_clients(host):
+    """[(tty, session)] of host's attached tmux clients, most recently active first."""
+    proc = on_host(host, "tmux list-clients -F '#{client_activity} #{client_tty} #{client_session}' 2>/dev/null")
+    rows = [line.split(' ', 2) for line in proc.stdout.splitlines() if line.count(' ') >= 2]
+    return [(tty, session) for _, tty, session in sorted(rows, key=lambda r: -int(r[0]))]
+
+
+def focus_pane(host, tmux_session, pane):
+    """Show pane in a terminal: one already on its tmux session, else the client you used last
+    (switched over, as you would with choose-tree), else a new terminal."""
+    q = shlex.quote
+    command = (f'tmux set -g set-titles on \\; set -g set-titles-string "#h:#S:#I:#W" \\; '
+               f'select-window -t {q(pane)} \\; select-pane -t {q(pane)}')
+    clients = tmux_clients(host)
+    if not any(session == tmux_session and terminal_window(host, session) for _, session in clients):
+        # Switch the most recent client whose terminal window we can find (an inactive tab can't be raised).
+        visible = [(tty, session) for tty, session in clients if terminal_window(host, session)]
+        if visible:
+            command += f' \\; switch-client -c {q(visible[0][0])} -t {q(pane)}'
+    on_host(host, command)
+    window = terminal_window(host, tmux_session, wait=2)
+    if window:
+        subprocess.run(['xdotool', 'windowactivate', window], capture_output=True)
+        return
+    attach = f'tmux attach -t {q(tmux_session)}'
+    if host == LOCAL:
+        argv = ['bash', '-lc', attach]
+    else:
+        argv = ['ssh', '-t', host, f'bash -lc {q(attach)}']
+    open_terminal(argv)
+    # A window spawned by an already-running WezTerm GUI may open behind the current one.
+    window = terminal_window(host, tmux_session, wait=5)
+    if window:
+        subprocess.run(['xdotool', 'windowactivate', window], capture_output=True)
+
+
+def open_terminal(argv):
+    """Run argv in a new WezTerm window (in the running WezTerm GUI if there is one)."""
+    wezterm = shutil.which('wezterm') or os.path.expanduser('~/.local/bin/wezterm')
+    subprocess.Popen([wezterm, 'start', '--cwd', os.path.expanduser('~'), '--', *argv],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+def open_session(host, session_id):
+    s = find_session(host, session_id)
+    mark_seen([f'{host}/{session_id}'])
+    tmux = (s or {}).get('tmux')
+    if tmux:
+        return focus_pane(host, tmux['session'], tmux['pane'])
+    # Not in tmux (or not live): claude-attach resumes it in a new tmux window.
+    cwd = (s or {}).get('cwd') or '~'
+    attach = f'exec ~/.local/bin/claude-attach {shlex.quote(session_id)} {shlex.quote(cwd)}'
+    argv = ['bash', '-lc', attach] if host == LOCAL else ['ssh', '-t', host, f'bash -lc {shlex.quote(attach)}']
+    open_terminal(argv)
+
+
+def new_session(host, directory):
+    script = (
+        'd=$1; [ -d "$d" ] || d=$HOME; '
+        "s=$(tmux list-sessions -F '#{session_last_attached} #{session_name}' 2>/dev/null"
+        " | sort -rn | head -1 | cut -d' ' -f2-); "
+        'if [ -z "$s" ]; then s=claude; tmux new-session -d -s "$s" -c "$d"; '
+        "p=$(tmux list-panes -t \"=$s\" -F '#{pane_id}' | head -1); "
+        'tmux send-keys -t "$p" claude Enter; '
+        "else p=$(tmux new-window -P -F '#{pane_id}' -t \"=$s:\" -c \"$d\" 'claude; exec bash -l'); fi; "
+        'echo "$s"; echo "$p"')
+    proc = on_host(host, f'bash -lc {shlex.quote(script)} _ {shlex.quote(directory)}')
+    lines = proc.stdout.split('\n')
+    if proc.returncode != 0 or len(lines) < 2:
+        sys.exit(f'could not start claude on {host}: {proc.stderr.strip()}')
+    focus_pane(host, lines[0], lines[1])
+
+
+def ago(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return f'{seconds}s'
+    if seconds < 5400:
+        return f'{seconds // 60}m'
+    if seconds < 172800:
+        return f'{seconds // 3600}h'
+    return f'{seconds // 86400}d'
+
+
+def list_text():
+    view = snapshot()
+    for h in view['hosts']:
+        if h['error']:
+            print(f"! {h['host']}: {h['error']}")
+    marks = {'ask': '?', 'done': '!', 'busy': '~', 'idle': ' '}
+    for s in view['sessions']:
+        tmux = s.get('tmux') or {}
+        where = f"{tmux.get('session')}:{tmux.get('window_index')}" if tmux else 'no tmux'
+        print(f"{marks[s['state']]} {s['state']:4} {s['host']:9} {where:10} "
+              f"{ago(view['now'] - (s.get('status_at') or view['now'])):>4}  {s.get('title') or s.get('name')}")
+        if s.get('prompt'):
+            print('      ' + ' / '.join(s['prompt'][:3]))
+        for c in s['children'][:3]:
+            print(f"      $ {c['cmd'][:100]}  ({ago(c['age'])})")
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ('-h', '--help'):
+        print(__doc__)
+    elif args[0] == 'snapshot':
+        json.dump(snapshot(), sys.stdout)
+    elif args[0] == 'jobs':
+        json.dump(jobs(), sys.stdout)
+    elif args[0] == 'list':
+        list_text()
+    elif args[0] == 'open' and len(args) == 3:
+        open_session(args[1], args[2])
+    elif args[0] == 'new' and len(args) in (2, 3):
+        new_session(args[1], args[2] if len(args) == 3 else '~')
+    elif args[0] == 'seen':
+        keys = [f'{args[1]}/{args[2]}'] if len(args) == 3 else \
+            [s['key'] for s in load_json(LAST, {}).get('sessions', [])]
+        mark_seen(keys)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == '__main__':
+    main()

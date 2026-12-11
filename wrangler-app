@@ -1,0 +1,717 @@
+#!/usr/bin/python3
+"""Claude Wrangler window: your Claude Code sessions and jobs, what needs you, when GPUs free up.
+
+Polls `claude-wrangler snapshot` (sessions, every 5 s) and `claude-wrangler jobs`
+(gpuq/tinker jobs, every 30 s) in background threads. Clicking a session or job
+runs `claude-wrangler open`, which focuses its tmux pane in a terminal.
+Closing the window keeps the app running so notifications still arrive;
+`wrangler-app --hidden` starts it without a window (for autostart).
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+
+gi.require_version('Gtk', '4.0')
+gi.require_version('Adw', '1')
+gi.require_version('Graphene', '1.0')
+from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gtk, Pango  # noqa: E402
+
+APP_ID = 'io.github.rrenaud.ClaudeWrangler'
+CLI = str(Path(__file__).resolve().parent / 'claude-wrangler')
+SESSION_EVERY, JOBS_EVERY = 5, 30
+QUIET_AFTER_PROMPT = 120  # seconds: no "Done" pop-up for the session you just prompted
+HOURS = 16  # timeline span
+
+CSS = b"""
+.cw-chip { border-radius: 12px; padding: 3px 10px; font-weight: 600; }
+.cw-chip-ask { background: #4a3220; color: #ffb37a; }
+.cw-chip-busy { background: #22324a; color: #9cc2ff; }
+.cw-chip-jobs { background: #2c2c32; color: #c8c8cc; }
+.cw-h2 { font-size: 11px; font-weight: 700; letter-spacing: 1px; }
+.cw-ask-h { color: #ffb37a; } .cw-busy-h { color: #9cc2ff; } .cw-plain-h { color: #c8c8cc; }
+.cw-card { background: #26262a; border-radius: 10px; padding: 10px 14px; }
+.cw-card-ask { background: #2a2522; border: 1px solid #5a3d27; }
+.cw-dim { color: #9a9aa0; }
+.cw-quote { color: #c8c8cc; }
+.cw-green { color: #8ff0a4; font-weight: 600; }
+.cw-draft { font-family: monospace; color: #ffd8b8; }
+.cw-open { background: #d97757; color: #1d1d20; font-weight: 600; }
+.cw-side { background: #212124; border-left: 1px solid #38383d; }
+.cw-err { color: #ff8a3d; }
+.cw-fail { color: #ff7b72; font-weight: 600; }
+progressbar trough { min-height: 8px; } progressbar progress { min-height: 8px; background: #62a0ea; }
+.cw-row-btn { padding: 0; background: none; }
+.cw-row-btn:hover > box { background: #2e2e33; }
+"""
+
+
+ENDED = ('done', 'failed', 'lost')
+
+
+def clock(t, now=None):
+    now = now or time.time()
+    lt, ln = time.localtime(t), time.localtime(now)
+    text = time.strftime('%I:%M %p', lt).lstrip('0')
+    return text if lt.tm_yday == ln.tm_yday else time.strftime('%a ', lt) + text
+
+
+def span(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 90:
+        return f'{seconds}s'
+    if seconds < 3600:
+        return f'{seconds // 60}m'
+    if seconds < 48 * 3600:
+        return f'{seconds // 3600}h {seconds % 3600 // 60}m'
+    return f'{seconds // 86400}d'
+
+
+def label(text, *classes, wrap=False, xalign=0.0, ellipsize=False, chars=None):
+    widget = Gtk.Label(label=text, xalign=xalign)
+    for c in filter(None, classes):
+        widget.add_css_class(c)
+    if wrap:
+        widget.set_wrap(True)
+        widget.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    if ellipsize:
+        widget.set_ellipsize(Pango.EllipsizeMode.END)
+    if chars:
+        widget.set_max_width_chars(chars)
+    return widget
+
+
+def clear(box):
+    while (child := box.get_first_child()) is not None:
+        box.remove(child)
+
+
+def run_cli(*args):
+    subprocess.Popen([CLI, *args], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def fetch(*args):
+    proc = subprocess.run([CLI, *args], capture_output=True, text=True, timeout=90)
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr.strip().splitlines() or ['failed'])[-1])
+    return json.loads(proc.stdout)
+
+
+def rgba(r, g, b, a=1.0):
+    color = Gdk.RGBA()
+    color.red, color.green, color.blue, color.alpha = r, g, b, a
+    return color
+
+
+def rect(x, y, w, h):
+    return Graphene.Rect().init(x, y, w, h)
+
+
+class Timeline(Gtk.Widget):
+    """Lanes per GPU (everyone's jobs) and per tinker run, from now to HOURS ahead."""
+    LABEL_W, LANE_H, TOP = 130, 40, 22
+
+    def __init__(self, on_click):
+        super().__init__(hexpand=True)
+        self.lanes, self.hits = [], []
+        self.on_click = on_click
+        self.set_has_tooltip(True)
+        self.connect('query-tooltip', self.tooltip)
+        click = Gtk.GestureClick()
+        click.connect('released', self.clicked)
+        self.add_controller(click)
+
+    def set_lanes(self, lanes):
+        self.lanes = lanes
+        self.queue_resize()
+        self.queue_draw()
+
+    def do_measure(self, orientation, for_size):
+        if orientation == Gtk.Orientation.VERTICAL:
+            h = self.TOP + len(self.lanes) * self.LANE_H + 4
+            return h, h, -1, -1
+        return 400, 800, -1, -1
+
+    def text(self, snap, x, y, text, size, color, max_w=None):
+        layout = self.create_pango_layout(text)
+        layout.set_font_description(Pango.FontDescription.from_string(f'Inter {size}'))
+        w, h = layout.get_pixel_size()
+        if max_w is not None and w > max_w:
+            return w
+        snap.save()
+        snap.translate(Graphene.Point().init(x, y))
+        snap.append_layout(layout, color)
+        snap.restore()
+        return w
+
+    def do_snapshot(self, snap):
+        width = self.get_width()
+        now = time.time()
+        plot_w = max(100, width - self.LABEL_W - 8)
+        x_of = lambda t: self.LABEL_W + (t - now) / (HOURS * 3600) * plot_w  # noqa: E731
+        self.hits = []
+        lanes_h = len(self.lanes) * self.LANE_H
+        first = now - now % 3600 + 3600
+        for i in range(HOURS + 1):
+            t = first + i * 3600
+            lt = time.localtime(t)
+            x = x_of(t)
+            if lt.tm_hour % 2 or x > width - 24:
+                continue
+            snap.append_color(rgba(1, 1, 1, .06), rect(x, self.TOP - 4, 1, lanes_h))
+            label_text = time.strftime('%I %p', lt).lstrip('0')
+            self.text(snap, x - 14, 0, label_text, 8, rgba(.6, .6, .63))
+        for i, lane in enumerate(self.lanes):
+            y = self.TOP + i * self.LANE_H
+            self.text(snap, 0, y + 2, lane['name'], 9.5, rgba(.91, .91, .92))
+            self.text(snap, 0, y + 18, lane['sub'], 8, rgba(.6, .6, .63))
+            snap.append_color(rgba(.114, .114, .125), rect(self.LABEL_W, y + 2, plot_w, self.LANE_H - 8))
+            for seg in lane['segments']:
+                x0 = max(self.LABEL_W, x_of(seg['start']))
+                x1 = min(self.LABEL_W + plot_w, x_of(seg['end']))
+                if x1 <= self.LABEL_W or x0 >= self.LABEL_W + plot_w:
+                    continue
+                w, h = max(3, x1 - x0 - 2), self.LANE_H - 12
+                if seg['mine'] and seg['state'] != 'queued':
+                    fill, edge = rgba(.24, .44, .69), rgba(.24, .44, .69)
+                elif seg['mine']:
+                    fill, edge = rgba(.15, .23, .33), rgba(.24, .44, .69)
+                else:
+                    fill, edge = rgba(.23, .23, .25), rgba(.29, .29, .31)
+                snap.append_color(edge, rect(x0, y + 4, w, h))
+                snap.append_color(fill, rect(x0 + 1, y + 5, w - 2, h - 2))
+                self.hits.append((x0, y + 4, w, h, seg))
+                snap.push_clip(rect(x0, y + 4, w, h))
+                self.text(snap, x0 + 5, y + 9, seg['short'], 8, rgba(.91, .91, .92), max_w=w - 8)
+                snap.pop()
+        snap.append_color(rgba(1, .54, .24), rect(self.LABEL_W, self.TOP - 6, 2, lanes_h + 2))
+
+    def hit(self, x, y):
+        for hx, hy, w, h, seg in self.hits:
+            if hx <= x <= hx + w and hy <= y <= hy + h:
+                return seg
+        return None
+
+    def tooltip(self, area, x, y, keyboard, tip):
+        seg = self.hit(x, y)
+        if not seg:
+            return False
+        who = 'you' if seg['mine'] else seg['user']
+        lines = [f"{seg['experiment'] or seg['id']} · {who} · {seg['state']}",
+                 f"{clock(seg['start'])} → {clock(seg['end'])}"]
+        if seg.get('description'):
+            lines.append(seg['description'][:160])
+        if seg.get('session_title'):
+            lines.append(f"↳ {seg['session_title']} (click to open)")
+        tip.set_text('\n'.join(lines))
+        return True
+
+    def clicked(self, gesture, n, x, y):
+        seg = self.hit(x, y)
+        if seg and seg.get('session_id'):
+            self.on_click(seg['session_host'], seg['session_id'])
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title='Claude Wrangler', default_width=1240, default_height=860)
+        self.app = app
+        self.set_hide_on_close(True)
+
+        header = Adw.HeaderBar()
+        self.chips = Gtk.Box(spacing=8)
+        header.pack_start(self.chips)
+        self.updated = label('loading…', 'cw-dim')
+        header.pack_end(self.updated)
+        refresh = Gtk.Button(icon_name='view-refresh-symbolic', tooltip_text='Refresh now')
+        refresh.connect('clicked', lambda *_: app.refresh_all())
+        header.pack_end(refresh)
+
+        main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, margin_top=16, margin_bottom=16,
+                       margin_start=20, margin_end=20)
+        self.errors = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        self.needs_h, self.needs = self.section(main, 'NEEDS YOU', 'cw-ask-h')
+        self.timeline_h, timeline_box = self.section(main, 'TIMELINE · NEXT 16 HOURS', 'cw-plain-h')
+        self.timeline = Timeline(app.open_session)
+        card = Gtk.Box(css_classes=['cw-card'])
+        card.append(self.timeline)
+        timeline_box.append(card)
+        self.legend = label('■ yours, running   □ yours, queued   ■ someone else   │ now  ·  hover a bar for details, click to open its session', 'cw-dim')
+        timeline_box.append(self.legend)
+        self.jobs_h, self.jobs = self.section(main, 'MY JOBS', 'cw-busy-h')
+        self.ended_h, self.ended = self.section(main, 'ENDED · LAST 12 HOURS', 'cw-plain-h')
+        main.prepend(self.errors)
+
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_top=16, margin_bottom=16,
+                       margin_start=16, margin_end=16)
+        self.res_h, self.resources = self.section(side, 'RESOURCES', 'cw-plain-h')
+        self.work_h, self.working = self.section(side, 'WORKING', 'cw-busy-h')
+        self.idle_exp = Gtk.Expander(label='Idle')
+        self.idle = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=6)
+        self.idle_exp.set_child(self.idle)
+        side.append(self.idle_exp)
+
+        main_scroll = Gtk.ScrolledWindow(hexpand=True, child=main, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        side_scroll = Gtk.ScrolledWindow(child=side, hscrollbar_policy=Gtk.PolicyType.NEVER)
+        side_scroll.set_size_request(330, -1)
+        side_scroll.add_css_class('cw-side')
+        body = Gtk.Box()
+        body.append(main_scroll)
+        body.append(side_scroll)
+
+        view = Adw.ToolbarView()
+        view.add_top_bar(header)
+        view.set_content(body)
+        self.set_content(view)
+
+    def section(self, parent, title, cls):
+        head = label(title, 'cw-h2', cls)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        wrap.append(head)
+        wrap.append(box)
+        parent.append(wrap)
+        return head, box
+
+    def clickable(self, child, callback, tooltip=None):
+        button = Gtk.Button(child=child, css_classes=['flat', 'cw-row-btn'], tooltip_text=tooltip)
+        button.connect('clicked', lambda *_: callback())
+        return button
+
+    # ---- rendering
+    def render(self, sessions, jobs, errors, updated_at):
+        now = time.time()
+        sessions = sessions or {'sessions': [], 'counts': {}, 'hosts': []}
+        jobs = jobs or {'jobs': [], 'resources': [], 'errors': []}
+        by_id = {s['session_id']: s for s in sessions['sessions']}
+        jobs_of = {}
+        for j in jobs['jobs']:
+            sid = (j.get('claude_session') or {}).get('session_id')
+            if sid and j['state'] not in ENDED:
+                jobs_of.setdefault(sid, []).append(j)
+
+        clear(self.errors)
+        for e in errors + [f"{h['host']}: {h['error']}" for h in sessions['hosts'] if h.get('error')] + \
+                [f"job source failed: {e['error']}" for e in jobs['errors']]:
+            self.errors.append(label(f'⚠ {e}', 'cw-err', wrap=True))
+
+        needs = [s for s in sessions['sessions'] if s['state'] in ('ask', 'done') or self.draft(s)]
+        working = [s for s in sessions['sessions'] if s['state'] == 'busy']
+        idle = [s for s in sessions['sessions'] if s['state'] == 'idle' and s not in needs]
+        running = [j for j in jobs['jobs'] if j['state'] not in ('queued',) + ENDED]
+        queued = [j for j in jobs['jobs'] if j['state'] == 'queued']
+        ended = [j for j in jobs['jobs'] if j['state'] in ENDED]
+
+        clear(self.chips)
+        for text, cls in ((f'{len(needs)} need you', 'cw-chip-ask'), (f'{len(working)} working', 'cw-chip-busy'),
+                          (f'{len(running)} jobs running · {len(queued)} queued', 'cw-chip-jobs')):
+            if not text.startswith('0 '):
+                self.chips.append(label(text, 'cw-chip', cls))
+        self.updated.set_label(f'updated {span(now - updated_at)} ago' if updated_at else 'loading…')
+
+        clear(self.needs)
+        self.needs_h.set_visible(bool(needs))
+        for s in needs:
+            self.needs.append(self.need_card(s, now, jobs_of))
+
+        lanes = []
+        for r in jobs['resources']:
+            mine_q = r['queued_mine']
+            lanes.append({'name': f"{r['host']}/{r['name']}",
+                          'sub': f"{r['queued']} queued" + (f", {mine_q} yours" if mine_q else ''),
+                          'segments': [self.seg(s, by_id) for s in r['segments']]})
+        for j in running:
+            if j['kind'] in ('tinker', 'cw') and j.get('end_at'):
+                sid = (j.get('claude_session') or {})
+                lanes.append({'name': f"tinker {j['resource'][:8]}" if j['kind'] == 'tinker' else j['host'],
+                              'sub': f"step {j['step']}/{j['steps']}" if j.get('steps') else 'running',
+                              'segments': [self.seg({'id': j['id'], 'start': j.get('start_at') or now - 1, 'end': j['end_at'],
+                                                     'state': 'running', 'mine': True, 'user': 'you',
+                                                     'experiment': j['resource'], 'description': j['description'],
+                                                     'session_host': sid.get('host'),
+                                                     'session_id': sid.get('session_id')}, by_id)]})
+        self.timeline.set_lanes(lanes)
+        self.timeline_h.set_visible(bool(lanes))
+        self.legend.set_visible(bool(lanes))
+
+        clear(self.ended)
+        self.ended_h.set_visible(bool(ended))
+        for j in ended[:6]:
+            self.ended.append(self.job_row(j, now, by_id))
+        if len(ended) > 6:
+            self.ended.append(label(f"+ {len(ended) - 6} more", 'cw-dim'))
+
+        clear(self.jobs)
+        self.jobs_h.set_visible(bool(running or queued))
+        for j in running + queued[:3]:
+            self.jobs.append(self.job_row(j, now, by_id))
+        if len(queued) > 3:
+            last = max((q['end_at'] or 0) for q in queued)
+            self.jobs.append(label(f"+ {len(queued) - 3} more queued, the last done ~{clock(last, now)}", 'cw-dim'))
+
+        clear(self.resources)
+        for r in jobs['resources']:
+            self.resources.append(self.resource_card(r, now))
+        for j in running:
+            if j['kind'] == 'tinker':
+                self.resources.append(self.small(f"tinker {j['resource'][:8]}",
+                                                 f"step {j.get('step')}/{j.get('steps')} · done ~{clock(j['end_at'], now)}"))
+
+        clear(self.working)
+        self.work_h.set_visible(bool(working))
+        for s in working:
+            what = s['children'][0]['cmd'] if s['children'] else (
+                f"{s['shells']} background shells" if s.get('shells') else 'thinking')
+            age = f" ({span(s['children'][0]['age'])})" if s['children'] else ''
+            sub = f"{self.where(s)} · {what[:70]}{age}"
+            self.working.append(self.clickable(self.small(s.get('title') or s['name'], sub),
+                                               lambda s=s: self.app.open_session(s['host'], s['session_id'])))
+
+        clear(self.idle)
+        self.idle_exp.set_label(f'Idle ({len(idle)})')
+        for s in idle:
+            n = len(jobs_of.get(s['session_id'], []))
+            sub = f"{self.where(s)} · idle {span(now - (s.get('status_at') or now))}" + (f" · {n} jobs" if n else '')
+            self.idle.append(self.clickable(self.small(s.get('title') or s['name'], sub),
+                                            lambda s=s: self.app.open_session(s['host'], s['session_id'])))
+
+    @staticmethod
+    def draft(s):
+        d = s.get('draft')
+        return d if d and not d.get('suggestion') and s['state'] == 'idle' else None
+
+    @staticmethod
+    def where(s):
+        t = s.get('tmux')
+        return f"{s['host']} · {t['session']}:{t['window_index']}" if t else f"{s['host']} · no tmux"
+
+    def seg(self, seg, by_id):
+        seg = dict(seg)
+        s = by_id.get(seg.get('session_id'))
+        seg['session_title'] = s and (s.get('title') or s['name'])
+        name = seg.get('experiment') or ''
+        desc = (seg.get('description') or '').split(':')[0]
+        if seg['mine']:
+            seg['short'] = desc if desc and len(desc) < 40 else name
+        else:
+            seg['short'] = seg['user'] or name
+        return seg
+
+    def small(self, title, sub):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        box.append(label(title, ellipsize=True))
+        box.append(label(sub, 'cw-dim', ellipsize=True))
+        box.get_first_child().set_markup(f'<b>{GLib.markup_escape_text(title)}</b>')
+        return box
+
+    def need_card(self, s, now, jobs_of):
+        card = Gtk.Box(spacing=14, css_classes=['cw-card', 'cw-card-ask'])
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True)
+        head = Gtk.Box(spacing=8)
+        title = label('', ellipsize=True)
+        title.set_markup(f"<b>{GLib.markup_escape_text(s.get('title') or s['name'])}</b>")
+        head.append(title)
+        when = {'ask': 'waiting on your answer', 'done': 'finished'}.get(s['state'], 'idle')
+        head.append(label(f"{self.where(s)} · {when} {span(now - (s.get('status_at') or now))} ago", 'cw-dim'))
+        text.append(head)
+        if s.get('prompt'):
+            text.append(label('\n'.join(s['prompt'][:6]), 'cw-quote', wrap=True))
+        elif self.draft(s):
+            line = label('', 'cw-quote', wrap=True)
+            line.set_markup('Unsent draft: <span font_family="monospace" foreground="#ffd8b8">'
+                            f"{GLib.markup_escape_text(s['draft']['text'])}</span>")
+            text.append(line)
+        elif s.get('last_assistant'):
+            text.append(label(f"“{s['last_assistant'][:260]}”", 'cw-quote', wrap=True))
+        if s.get('draft', {}) and (s.get('draft') or {}).get('suggestion'):
+            text.append(label(f"Suggested reply: {s['draft']['text']}", 'cw-dim', wrap=True))
+        js = jobs_of.get(s['session_id'], [])
+        if js:
+            text.append(label(f"{len(js)} of its jobs in flight · next done ~{clock(min(j['end_at'] or 1e18 for j in js), now)}",
+                              'cw-dim'))
+        card.append(text)
+        buttons = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.CENTER)
+        open_btn = Gtk.Button(label='Open in tmux', css_classes=['cw-open'])
+        open_btn.connect('clicked', lambda *_: self.app.open_session(s['host'], s['session_id']))
+        buttons.append(open_btn)
+        if s['state'] == 'done':
+            read = Gtk.Button(label='Mark read', css_classes=['flat'])
+            read.connect('clicked', lambda *_: self.app.mark_seen(s['host'], s['session_id']))
+            buttons.append(read)
+        card.append(buttons)
+        return card
+
+    def job_row(self, j, now, by_id):
+        row = Gtk.Box(spacing=14, css_classes=['cw-card'])
+        left = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3, hexpand=True)
+        name = j['description'] or j['experiment'] or j['id']
+        if j['kind'] == 'tinker':
+            name = ' · '.join(p for p in name.split(' · ') if not p.startswith(('step ', 'last request')))
+        title = label('', ellipsize=True)
+        title.set_markup(f'<b>{GLib.markup_escape_text(name)}</b>')
+        left.append(title)
+        sess = j.get('claude_session') or {}
+        live = by_id.get(sess.get('session_id'))
+        stitle = (live and (live.get('title') or live['name'])) or sess.get('title')
+        where = {'gpuq': f"{j['host']}/{j['resource']}", 'tinker': f"tinker {j['resource'][:8]}"}.get(j['kind'], j['host'])
+        if j.get('tags', {}).get('tinker'):
+            where += f" · tinker {j['tags']['tinker'][:8]}"
+        if j['state'] == 'queued':
+            state = f"queued #{j['position']}"
+        elif j['state'] == 'failed':
+            state = f"failed ({j['signal'] or 'exit ' + str(j['exit_code'])})"
+        elif j['state'] == 'lost':
+            state = 'lost: killed without recording an end'
+        else:
+            state = j['state']
+        left.append(label(f"{where} · {state}" + (f" · ↳ {stitle}" if stitle else ''), 'cw-dim', ellipsize=True))
+        row.append(left)
+        mid = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, valign=Gtk.Align.CENTER)
+        mid.set_size_request(220, -1)
+        bar = Gtk.ProgressBar(fraction=j.get('progress') or 0)
+        mid.append(bar)
+        if j.get('steps') and j.get('step') is not None:
+            detail = f"step {j['step']} / {j['steps']}"
+        elif j['state'] == 'queued' and j.get('start_at'):
+            detail = f"starts ~{clock(j['start_at'], now)}"
+        elif j.get('start_at'):
+            detail = f"{round(100 * (j.get('progress') or 0))}% · {span(now - j['start_at'])} elapsed"
+        else:
+            detail = ''
+        if j.get('msg'):
+            detail = f"{detail} · {j['msg']}" if detail else j['msg']
+        mid.append(label(detail, 'cw-dim', ellipsize=True))
+        row.append(mid)
+        right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, valign=Gtk.Align.CENTER)
+        right.set_size_request(130, -1)
+        end = label('', 'cw-fail' if j['state'] in ('failed', 'lost') else None, xalign=1)
+        if j['state'] in ENDED:
+            mark = {'done': '✓', 'failed': '✗', 'lost': '?'}[j['state']]
+            end.set_markup(f"<b>{mark} {clock(j['ended_at'], now) if j.get('ended_at') else ''}</b>")
+            right.append(end)
+            right.append(label(f"{span(now - j['ended_at'])} ago" if j.get('ended_at') else '', 'cw-dim', xalign=1))
+        else:
+            end.set_markup(f"<b>{clock(j['end_at'], now) if j['end_at'] else '?'}</b>")
+            right.append(end)
+            right.append(label(f"in {span(j['end_at'] - now)}" if j['end_at'] else '', 'cw-dim', xalign=1))
+        row.append(right)
+        if sess.get('session_id'):
+            return self.clickable(row, lambda: self.app.open_session(sess.get('host'), sess['session_id']),
+                                  'Open the Claude session that launched it')
+        return row
+
+    def resource_card(self, r, now):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        head = Gtk.Box()
+        title = label('')
+        title.set_markup(f"<b>{r['host']} / {r['name']}</b>")
+        title.set_hexpand(True)
+        head.append(title)
+        owner = 'free' if not r['user'] else ('yours' if r['mine'] else r['user'])
+        head.append(label(owner, 'cw-busy-h' if r['mine'] else 'cw-dim'))
+        box.append(head)
+        segs = r['segments']
+        # When is it free for me: the end of the last job, and how long others hold it before that.
+        mine = [s for s in segs if s['mine']]
+        if not segs:
+            text = '<span foreground="#8ff0a4"><b>Free now</b></span>'
+        else:
+            parts = []
+            if r['mine'] and r['busy_until_active']:
+                parts.append(f"Current job ends {clock(r['busy_until_active'], now)}.")
+            elif r['user']:
+                parts.append(f"{r['user']} until {clock(r['busy_until_active'] or now, now)}.")
+            if mine and len(mine) > (1 if r['mine'] else 0):
+                parts.append(f"Your {len(mine) - (1 if r['mine'] else 0)} queued jobs run to ~{clock(max(s['end'] for s in mine), now)}.")
+            others_after = [s for s in segs if not s['mine'] and s['start'] >= (max(s['end'] for s in mine) if mine else now)]
+            if others_after:
+                users = sorted({s['user'] for s in others_after})
+                parts.append(f"Then {len(others_after)} of {', '.join(users)}'s.")
+            parts.append(f'Free at <span foreground="#8ff0a4"><b>~{clock(r["free_at"], now)}</b></span>.')
+            text = ' '.join(GLib.markup_escape_text(p) if '<span' not in p else p for p in parts)
+        body = label('', 'cw-quote', wrap=True)
+        body.set_markup(text)
+        box.append(body)
+        if r['segments'] and r['segments'][0]['state'] != 'queued':
+            first = r['segments'][0]
+            bar = Gtk.ProgressBar(fraction=min(1, max(0, (now - first['start']) / max(1, first['end'] - first['start']))))
+            box.append(bar)
+        return box
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.sessions = self.jobs = None
+        self.updated_at = 0
+        self.errors = []
+        self.prev_states, self.prev_jobs, self.prev_free = None, None, None
+        self.notified = set()  # (kind, job id) already announced
+        self.window = None
+        self.lock = threading.Lock()
+        action = Gio.SimpleAction.new('open-session', GLib.VariantType.new('s'))
+        action.connect('activate', lambda a, v: self.open_session(*v.get_string().split(' ', 1)))
+        self.add_action(action)
+        show = Gio.SimpleAction.new('show', None)
+        show.connect('activate', lambda *_: self.present())
+        self.add_action(show)
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        Gtk.Window.set_default_icon_name(APP_ID)
+        self.hold()  # keep running with the window closed, for notifications
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), provider,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.window = Window(self)
+        self.loop('snapshot', SESSION_EVERY)
+        self.loop('jobs', JOBS_EVERY)
+        GLib.timeout_add_seconds(1, self.tick)
+
+    def do_command_line(self, command_line):
+        if '--quit' in command_line.get_arguments():
+            self.quit()
+        elif '--test-notify' in command_line.get_arguments():
+            self.notify('test', 'Claude Wrangler notifications work', 'Click to open the window.')
+        elif '--hidden' not in command_line.get_arguments():
+            self.present()
+        return 0
+
+    def present(self):
+        self.window.present()
+
+    def tick(self):
+        if self.window.get_visible() and self.updated_at:
+            self.window.updated.set_label(f'updated {span(time.time() - self.updated_at)} ago')
+        return True
+
+    def loop(self, what, every):
+        def worker():
+            while True:
+                self.fetch(what)
+                time.sleep(every)  # polling cadence for a periodic refresh
+        threading.Thread(target=worker, daemon=True).start()
+
+    def fetch(self, what):
+        try:
+            data = fetch(what)
+            err = None
+        except Exception as e:  # noqa: BLE001
+            data, err = None, f'{what}: {e}'
+        GLib.idle_add(self.update, what, data, err)
+
+    def refresh_all(self):
+        for what in ('snapshot', 'jobs'):
+            threading.Thread(target=self.fetch, args=(what,), daemon=True).start()
+
+    def update(self, what, data, err):
+        self.errors = [e for e in self.errors if not e.startswith(what)] + ([err] if err else [])
+        if data is not None:
+            if what == 'snapshot':
+                self.notify_sessions(data)
+                self.sessions = data
+                self.updated_at = time.time()
+            else:
+                self.notify_jobs(data)
+                self.jobs = data
+        self.window.render(self.sessions, self.jobs, self.errors, self.updated_at)
+        return False
+
+    # ---- notifications
+    def notify(self, key, title, body, session=None, urgent=False):
+        n = Gio.Notification.new(title)
+        n.set_body(body)
+        if urgent:
+            n.set_priority(Gio.NotificationPriority.HIGH)
+        if session and session[1]:
+            action = Gio.Action.print_detailed_name('app.open-session', GLib.Variant('s', f'{session[0]} {session[1]}'))
+            n.set_default_action(action)
+            n.add_button('Open in tmux', action)
+        else:
+            n.set_default_action('app.show')
+        self.send_notification(key, n)
+
+    def notify_sessions(self, data):
+        states = {s['key']: s['state'] for s in data['sessions']}
+        # Claude Code pops up its own notice when a turn ends. If you prompted that session last,
+        # and under QUIET_AFTER_PROMPT ago, you're still watching it, so skip our duplicate.
+        prompted = [s for s in data['sessions'] if s.get('last_user_ts')]
+        latest = max(prompted, key=lambda s: s['last_user_ts'], default=None)
+        if self.prev_states is not None:
+            for s in data['sessions']:
+                before = self.prev_states.get(s['key'])
+                if before and before != s['state'] and s['state'] in ('ask', 'done'):
+                    title = s.get('title') or s['name']
+                    if s['state'] == 'ask':
+                        self.notify(s['key'], f'Needs you: {title}', '\n'.join(s.get('prompt') or [])[:300] or s['host'],
+                                    (s['host'], s['session_id']), urgent=True)
+                    elif not (s is latest and time.time() - s['last_user_ts'] < QUIET_AFTER_PROMPT):
+                        self.notify(s['key'], f'Done: {title}', (s.get('last_assistant') or '')[:300],
+                                    (s['host'], s['session_id']))
+        self.prev_states = states
+
+    def notify_jobs(self, data):
+        """Notify each job transition once. A host whose source failed this poll keeps its
+        previous jobs, so a flaky source never reads as "finished" and then "started" again."""
+        now = time.time()
+        ok = set(data.get('sources_ok', []))
+        current = {j['id']: j for j in data['jobs']}
+        if self.prev_jobs is not None:
+            for jid, j in self.prev_jobs.items():
+                if j['source'] not in ok:
+                    current.setdefault(jid, j)
+        free = {f"{r['host']}/{r['name']}": not r['segments'] for r in data['resources']}
+        for res, was in (self.prev_free or {}).items():
+            free.setdefault(res, was)
+        if self.prev_jobs is not None:
+            for jid, j in self.prev_jobs.items():
+                sess = j.get('claude_session') or {}
+                target = (sess.get('host'), sess.get('session_id'))
+                name = j['description'] or j['experiment'] or jid
+                now_j = current.get(jid)
+                if (j['state'] not in ENDED and now_j and now_j['state'] in ENDED
+                        and ('done', jid) not in self.notified):
+                    self.notified.add(('done', jid))
+                    verdict = {'done': 'Job done', 'failed': 'Job failed', 'lost': 'Job lost'}[now_j['state']]
+                    why = {'failed': f" ({now_j.get('signal') or 'exit ' + str(now_j.get('exit_code'))})",
+                           'lost': ' (killed without recording an end)'}.get(now_j['state'], '')
+                    self.notify(f'job-{jid}', f"{verdict}: {name[:80]}{why}",
+                                f"{j['host']} · ran {span((now_j.get('ended_at') or now) - (j.get('start_at') or now))}"
+                                + (f" · {now_j['msg']}" if now_j.get('msg') else ''),
+                                target, urgent=now_j['state'] != 'done')
+                elif (jid not in current and j['state'] not in ('queued',) + ENDED
+                      and ('done', jid) not in self.notified):
+                    self.notified.add(('done', jid))
+                    self.notify(f'job-{jid}', f"Job finished: {name[:80]}",
+                                f"{j['host']}/{j['resource']}" + (f" · from {sess.get('title')}" if sess.get('title') else ''),
+                                target)
+                elif (jid in current and j['state'] == 'queued' and current[jid]['state'] != 'queued'
+                      and ('start', jid) not in self.notified):
+                    self.notified.add(('start', jid))
+                    self.notify(f'job-{jid}', f"Job started: {name[:80]}",
+                                f"{j['host']}/{j['resource']} · done ~{clock(current[jid]['end_at'] or now)}", target)
+            for res, is_free in free.items():
+                if is_free and self.prev_free.get(res) is False:
+                    self.notify(f'free-{res}', f'{res} is free', 'Nothing running or queued on it now.')
+        self.prev_jobs, self.prev_free = current, free
+
+    # ---- actions
+    def open_session(self, host, session_id):
+        if host and session_id:
+            run_cli('open', host, session_id)
+            GLib.timeout_add(1500, lambda: self.refresh_all() and False)
+
+    def mark_seen(self, host, session_id):
+        subprocess.run([CLI, 'seen', host, session_id])
+        self.refresh_all()
+
+
+if __name__ == '__main__':
+    sys.exit(App().run(sys.argv))
