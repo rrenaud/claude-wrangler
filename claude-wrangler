@@ -342,12 +342,23 @@ def terminal_window(host, tmux_session, wait=0.0):
         try:
             proc = subprocess.run(['xdotool', 'search', '--name', f'^{re.escape(host)}:{re.escape(tmux_session)}:'],
                                   capture_output=True, text=True, timeout=3)
-            ids = proc.stdout.split()
+            ids = [w for w in proc.stdout.split() if not is_frame(w)]
         except (OSError, subprocess.TimeoutExpired):
             return None
         if ids or time.time() >= deadline:
             return ids[-1] if ids else None
         time.sleep(0.1)
+
+
+def is_frame(window):
+    """Whether an X window is a decoration frame, not a terminal. GNOME's mutter draws titlebars for
+    server-side-decorated clients like WezTerm as 'mutter-x11-frames' windows that copy the client's
+    title, so a title search finds the frame too, and raising it does nothing."""
+    try:
+        proc = subprocess.run(['xprop', '-id', window, 'WM_CLASS'], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return 'mutter-x11-frames' in proc.stdout
 
 
 def tmux_clients(host):

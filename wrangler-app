@@ -447,21 +447,24 @@ class Window(Adw.ApplicationWindow):
                               'cw-dim'))
         card.append(text)
         buttons = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, valign=Gtk.Align.CENTER)
-        open_btn = Gtk.Button(label='Open in tmux', css_classes=['cw-open'])
-        if (s['host'], s['session_id']) in self.app.opening:
-            busy = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
-            busy.append(Gtk.Spinner(spinning=True))
-            busy.append(label('Opening…'))
-            open_btn.set_child(busy)
-            open_btn.set_sensitive(False)
-        open_btn.connect('clicked', lambda *_: self.app.open_session(s['host'], s['session_id']))
-        buttons.append(open_btn)
+        buttons.append(self.open_button(s['host'], s['session_id']))
         if s['state'] == 'done':
             read = Gtk.Button(label='Mark read', css_classes=['flat'])
             read.connect('clicked', lambda *_: self.app.mark_seen(s['host'], s['session_id']))
             buttons.append(read)
         card.append(buttons)
         return card
+
+    def open_button(self, host, session_id, tooltip=None):
+        button = Gtk.Button(label='Open in tmux', css_classes=['cw-open'], tooltip_text=tooltip)
+        if (host, session_id) in self.app.opening:
+            busy = Gtk.Box(spacing=6, halign=Gtk.Align.CENTER)
+            busy.append(Gtk.Spinner(spinning=True))
+            busy.append(label('Opening…'))
+            button.set_child(busy)
+            button.set_sensitive(False)
+        button.connect('clicked', lambda *_: self.app.open_session(host, session_id))
+        return button
 
     def job_row(self, j, now, by_id):
         row = Gtk.Box(spacing=14, css_classes=['cw-card'])
@@ -517,6 +520,14 @@ class Window(Adw.ApplicationWindow):
             right.append(end)
             right.append(label(f"in {span(j['end_at'] - now)}" if j['end_at'] else '', 'cw-dim', xalign=1))
         row.append(right)
+        if sess.get('session_id') and j['state'] in ENDED:
+            # A finished job's next step is usually back in its session: say so with a button.
+            btn = self.open_button(sess.get('host'), sess['session_id'], 'Open the Claude session that launched it')
+            btn.set_valign(Gtk.Align.CENTER)
+            row.append(btn)
+            for child in (left, mid, right):
+                child.set_valign(Gtk.Align.CENTER)
+            return row
         if sess.get('session_id'):
             return self.clickable(row, lambda: self.app.open_session(sess.get('host'), sess['session_id']),
                                   'Open the Claude session that launched it')
