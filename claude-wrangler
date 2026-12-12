@@ -49,13 +49,23 @@ def config():
 def ssh_argv(host, *extra):
     CACHE.mkdir(parents=True, exist_ok=True)
     return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', '-o', 'ControlMaster=auto',
-            '-o', f'ControlPath={CACHE}/ssh-%r@%h:%p', '-o', 'ControlPersist=10m', *extra, host]
+            '-o', f'ControlPath={CACHE}/ssh-%r@%h:%p', '-o', 'ControlPersist=10m',
+            # A master whose TCP link died (sleep, network change) would otherwise hang every
+            # command sent through it until ControlPersist lapses, which reuse keeps postponing.
+            '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2', *extra, host]
 
 
 def on_host(host, command, stdin=None, timeout=15):
     """Run a shell command on host (locally if it is this machine)."""
     argv = ['sh', '-c', command] if host == LOCAL else ssh_argv(host) + [command]
-    return subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout)
+    try:
+        return subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        if host == LOCAL:
+            raise
+        # Probably a wedged master: drop it so the next call opens a fresh connection.
+        subprocess.run(ssh_argv(host, '-O', 'exit'), capture_output=True, timeout=5)
+        raise TimeoutError(f'ssh {host} timed out after {timeout}s') from None
 
 
 def probe(host):
